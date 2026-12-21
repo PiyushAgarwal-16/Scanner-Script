@@ -1,0 +1,581 @@
+"""
+scanner_core.py - logic for batch-scanning answer booklets (no GUI).
+
+Flow: pages arrive one by one -> BookletBatcher.feed(img)
+  * first page of a booklet must carry the student barcode (fixed area)
+  * next pages are counted up to `pages_per_booklet`
+  * student barcode too early  -> ScanError (pages missing)
+  * no student barcode after N -> ScanError (extra page / unreadable barcode)
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field, asdict, fields
+from pathlib import Path
+
+import cv2
+import numpy as np
+import zxingcpp
+import img2pdf
+
+FORMATS = ["Any", "QRCode", "Code128", "Code39", "Code93", "Codabar",
+           "EAN13", "EAN8", "ITF", "DataMatrix", "PDF417"]
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp",
+              ".pnm", ".ppm", ".pgm", ".pbm")
+SANE_MODES = ["Color", "Gray", "Lineart"]
+DPI_OPTIONS = [150, 200, 300, 400, 600]
+PAGE_SIZES = {
+    "A4": (210.0, 297.0, False),
+    "Letter": (215.872, 279.364, False),
+    "Legal": (215.872, 355.6, False),
+    "Auto": (215.872, 360.0, True),
+}
+
+
+def find_scanimage():
+    """Return path to SANE's scanimage binary, including Homebrew locations."""
+    found = shutil.which("scanimage")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/scanimage", "/usr/local/bin/scanimage"):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def default_source():
+    return "sane" if (sys.platform != "win32" and find_scanimage()) else "folder"
+
+
+def list_sane_devices(timeout=15):
+    """Return list of (device_id, description) tuples reported by scanimage."""
+    scanimage = find_scanimage()
+    if not scanimage:
+        return []
+    try:
+        res = subprocess.run(
+            [scanimage, "-f", "%d\t%v %m%n"],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    devices = []
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "\t" in line:
+            dev_id, desc = line.split("\t", 1)
+            devices.append((dev_id.strip(), desc.strip()))
+        else:
+            devices.append((line, line))
+    devices.sort(key=lambda item: (0 if "fi-8170" in item[0].lower() else 1, item[0]))
+    return devices
+
+
+class ScanError(Exception):
+    """Raised when scanning must stop."""
+
+
+# ------------------------------------------------------------------ settings
+@dataclass
+class Settings:
+    pages_per_booklet: int = 16                  # 16 / 32 / 40
+    source: str = field(default_factory=default_source)  # "sane", "folder", or "twain"
+    watch_dir: str = ""
+    out_dir: str = ""
+    error_dir: str = ""
+    # SANE direct scanner options (macOS/Linux USB scanners such as Ricoh fi-8170)
+    sane_device: str = ""
+    sane_duplex: bool = True
+    sane_mode: str = "Color"
+    page_size: str = "A4"
+    double_feed_stop: bool = True
+    deskew: bool = True
+    # areas are fractions of the page: [x, y, width, height]
+    student_roi: list = field(default_factory=lambda: [0.10, 0.05, 0.50, 0.12])
+    pageno_roi: list = field(default_factory=lambda: [0.70, 0.00, 0.30, 0.08])
+    student_format: str = "Any"
+    pageno_format: str = "Any"
+    student_remove_regex: str = r"[^A-Za-z0-9]"  # characters removed from the file name
+    student_min_len: int = 4
+    pageno_regex: str = r"\d+"
+    check_page_numbers: bool = True
+    strict_pageno: bool = False                  # stop if page-no barcode unreadable
+    dpi: int = 200
+    jpeg_quality: int = 75
+
+    @staticmethod
+    def load(path):
+        s = Settings()
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            names = {f.name for f in fields(Settings)}
+            for k, v in data.items():
+                if k in names:
+                    setattr(s, k, v)
+        except (OSError, ValueError):
+            pass
+        return s
+
+    def save(self, path):
+        Path(path).write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+
+
+# ------------------------------------------------------------------ barcode reading
+def _fmt(name):
+    return None if name in (None, "", "Any") else getattr(zxingcpp.BarcodeFormat, name)
+
+
+def read_all(img, fmt="Any"):
+    """All barcodes zxing finds in an image (list of Barcode objects)."""
+    f = _fmt(fmt)
+    return zxingcpp.read_barcodes(img, formats=f) if f is not None else zxingcpp.read_barcodes(img)
+
+
+def crop_roi(img, roi):
+    h, w = img.shape[:2]
+    x, y, rw, rh = roi
+    x0, y0 = max(0, int(x * w)), max(0, int(y * h))
+    x1, y1 = min(w, int((x + rw) * w)), min(h, int((y + rh) * h))
+    return img[y0:y1, x0:x1]
+
+
+def read_roi(img, roi, fmt="Any"):
+    """Decode the barcode inside an area. Returns text or None."""
+    region = crop_roi(img, roi)
+    if region.size == 0:
+        return None
+    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY) if region.ndim == 3 else region
+    gray = cv2.copyMakeBorder(gray, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)  # quiet zone
+    variants = [
+        gray,
+        cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1],
+        cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC),
+        cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                              cv2.THRESH_BINARY, 31, 10),
+    ]
+    for v in variants:
+        res = read_all(v, fmt)
+        if res:
+            return res[0].text.strip()
+    return None
+
+
+def clean_student(raw, s: Settings):
+    if not raw:
+        return None
+    try:
+        out = re.sub(s.student_remove_regex, "", raw) if s.student_remove_regex else raw
+    except re.error:
+        out = raw
+    return out if len(out) >= s.student_min_len else None
+
+
+def parse_pageno(raw, s: Settings):
+    if not raw:
+        return None
+    try:
+        m = re.search(s.pageno_regex, raw)
+        if not m:
+            return None
+        return int(m.group(1) if m.groups() else m.group(0))
+    except (re.error, ValueError):
+        return None
+
+
+# ------------------------------------------------------------------ files
+def imread_any(path):
+    """cv2.imread that also works with non-ASCII Windows paths."""
+    data = np.fromfile(str(path), dtype=np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def write_pdf(imgs, path, s: Settings):
+    blobs = []
+    for im in imgs:
+        ok, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, s.jpeg_quality])
+        if ok:
+            blobs.append(buf.tobytes())
+    layout = img2pdf.get_fixed_dpi_layout_fun((s.dpi, s.dpi))
+    Path(path).write_bytes(img2pdf.convert(blobs, layout_fun=layout))
+
+
+def safe_name(txt):
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", txt) or "unknown"
+
+
+# ------------------------------------------------------------------ the state machine
+class BookletBatcher:
+    def __init__(self, s: Settings):
+        self.s = s
+        self.student = None
+        self.pages = []
+        self.saved = 0
+        self.total_pages = 0
+        Path(s.out_dir).mkdir(parents=True, exist_ok=True)
+        Path(s.error_dir).mkdir(parents=True, exist_ok=True)
+
+    @property
+    def count(self):
+        return len(self.pages)
+
+    def feed(self, img):
+        """Process one page. Returns a dict of events; raises ScanError to stop."""
+        s = self.s
+        self.total_pages += 1
+        ev = {"warnings": []}
+        raw_student = read_roi(img, s.student_roi, s.student_format)
+        student = clean_student(raw_student, s)
+
+        if self.student is None:                       # expecting a FIRST page
+            if not student:
+                self._dump_error(img)
+                why = (f"found '{raw_student}' but it is invalid"
+                       if raw_student else "no barcode found")
+                raise ScanError(
+                    f"Expected first page of a new booklet, but {why} in the student area. "
+                    f"(extra page, page out of order, or unreadable barcode)")
+            self.student, self.pages = student, [img]
+            self._check_pageno(img, 1, ev)
+        else:                                          # inside a booklet
+            if raw_student:                            # barcode arrived too early
+                n, cur = self.count, self.student
+                self._dump_error(img)
+                raise ScanError(
+                    f"Student barcode '{raw_student}' arrived after only {n} pages of "
+                    f"'{cur}' (expected {s.pages_per_booklet}). Pages are missing.")
+            self.pages.append(img)
+            self._check_pageno(img, self.count, ev)
+
+        ev["student"], ev["count"] = self.student, self.count
+        if self.count == s.pages_per_booklet:
+            ev["saved_as"], dup = self._save()
+            if dup:
+                ev["warnings"].append(f"Duplicate student barcode - saved as {ev['saved_as']}")
+        return ev
+
+    def _check_pageno(self, img, expected, ev):
+        s = self.s
+        if not s.check_page_numbers:
+            return
+        raw = read_roi(img, s.pageno_roi, s.pageno_format)
+        n = parse_pageno(raw, s)
+        if n is None:
+            msg = f"page {expected}: page-number barcode unreadable"
+            if s.strict_pageno:
+                cur = self.student
+                self._dump_error(None)
+                raise ScanError(f"{cur}: {msg}")
+            ev["warnings"].append(msg)
+        elif n != expected:
+            cur = self.student
+            self._dump_error(None)
+            raise ScanError(f"{cur}: page-number barcode says {n} (raw '{raw}'), "
+                            f"expected {expected}. Page missing or out of order.")
+
+    def _save(self):
+        base = safe_name(self.student)
+        path = Path(self.s.out_dir) / f"{base}.pdf"
+        i, dup = 1, False
+        while path.exists():
+            path, dup = Path(self.s.out_dir) / f"{base}_dup{i}.pdf", True
+            i += 1
+        write_pdf(self.pages, path, self.s)
+        self.saved += 1
+        self.student, self.pages = None, []
+        return path.name, dup
+
+    def _dump_error(self, img):
+        """Keep everything scanned so far; booklet state is reset."""
+        pages = list(self.pages)
+        if img is not None:
+            pages.append(img)
+        if pages:
+            tag = safe_name(self.student or "unknown")
+            write_pdf(pages, Path(self.s.error_dir) / f"{tag}_{int(time.time())}_INCOMPLETE.pdf", self.s)
+        self.student, self.pages = None, []
+
+    def abort_partial(self):
+        """User pressed Stop in the middle of a booklet."""
+        n = self.count
+        if n:
+            self._dump_error(None)
+        return n
+
+
+# ------------------------------------------------------------------ page sources
+def folder_pages(watch_dir, stop_event, poll=0.3):
+    """Yield (path, image) as the scanner drops files into watch_dir."""
+    folder = Path(watch_dir)
+    while not stop_event.is_set():
+        files = sorted((p for p in folder.iterdir() if p.suffix.lower() in IMAGE_EXTS),
+                       key=lambda p: [int(t) if t.isdigit() else t.lower()
+                                      for t in re.split(r"(\d+)", p.name)])
+        if not files:
+            time.sleep(poll)
+            continue
+        for p in files:
+            if stop_event.is_set():
+                return
+            size = -1
+            for _ in range(50):                       # wait until the scanner finished writing
+                now = p.stat().st_size
+                if now == size and now > 0:
+                    break
+                size = now
+                time.sleep(0.1)
+            img = imread_any(p)
+            if img is not None:
+                yield p, img
+
+
+def _resolve_sane_device(s: Settings):
+    scanimage = find_scanimage()
+    if not scanimage:
+        raise RuntimeError(
+            "SANE (`scanimage`) was not found. On macOS, run `brew install sane-backends`."
+        )
+    device = (s.sane_device or "").strip()
+    if not device:
+        devices = list_sane_devices()
+        if not devices:
+            raise RuntimeError(
+                "No SANE scanner detected. Check that the Ricoh fi-8170 is powered on and connected via USB."
+            )
+        device = devices[0][0]
+    return scanimage, device
+
+
+def build_sane_command(scanimage, device, batch_pattern, s: Settings,
+                       duplex=None, batch_count=None):
+    """Build the scanimage CLI command for direct ADF scanning."""
+    pw, ph, use_ald = PAGE_SIZES.get(s.page_size, PAGE_SIZES["A4"])
+    use_duplex = s.sane_duplex if duplex is None else duplex
+    mode = s.sane_mode if s.sane_mode in SANE_MODES else "Color"
+    cmd = [
+        scanimage,
+        "-d", device,
+        "--source", "ADF Duplex" if use_duplex else "ADF Front",
+        "--mode", mode,
+        "--resolution", str(int(s.dpi)),
+        "--format=pnm",
+        f"--batch={batch_pattern}",
+        "--batch-print",
+        "--buffermode=On",
+        "--page-width", str(pw),
+        "--page-height", str(ph),
+        "-x", str(pw),
+        "-y", str(ph),
+    ]
+    if batch_count is not None:
+        cmd.append(f"--batch-count={int(batch_count)}")
+    if use_ald:
+        cmd.append("--ald=yes")
+    if s.double_feed_stop:
+        cmd += ["--df-action", "Stop", "--df-thickness=yes", "--df-length=yes"]
+    if s.deskew:
+        cmd.append("--swdeskew=yes")
+    return cmd
+
+
+def _format_sane_error(stderr_text, returncode, pages_seen):
+    """Return an error message if scanimage ended abnormally, else None."""
+    text = (stderr_text or "").strip()
+    low = text.lower()
+    fatal_tokens = (
+        "double feed", "jam", "cover open", "i/o error", "invalid argument",
+        "device busy", "access denied", "open of device", "sane_open",
+        "failed to", "error during device",
+    )
+    if any(tok in low for tok in fatal_tokens):
+        return text or f"Scanner error (exit code {returncode})."
+    out_of_docs = "out of documents" in low or "no docs" in low
+    if out_of_docs:
+        if pages_seen == 0:
+            return "No sheets detected in the feeder. Load answer sheets into the ADF and try again."
+        return None
+    if returncode != 0:
+        return text or f"scanimage exited with code {returncode}."
+    return None
+
+
+def scan_one_sample(s: Settings, out_path):
+    """Scan the front side of a single sheet to out_path (PNG) for barcode calibration."""
+    scanimage, device = _resolve_sane_device(s)
+    with tempfile.TemporaryDirectory(prefix="booklet_sample_") as tmp:
+        pattern = str(Path(tmp) / "sample_%05d.pnm")
+        cmd = build_sane_command(scanimage, device, pattern, s, duplex=False, batch_count=1)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        files = [Path(line.strip()) for line in res.stdout.splitlines() if line.strip()]
+        files = [p for p in files if p.is_file()]
+        if not files:
+            err = _format_sane_error(res.stderr, res.returncode, 0)
+            raise RuntimeError(err or "No sample page was scanned.")
+        img = imread_any(files[0])
+        if img is None:
+            raise RuntimeError("Could not decode the scanned sample image.")
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        ok, buf = cv2.imencode(".png", img)
+        if not ok:
+            raise RuntimeError("Could not encode the scanned sample image.")
+        out_path.write_bytes(buf.tobytes())
+        return out_path
+
+
+def sane_pages(stop_event, s: Settings):
+    """
+    Direct scanner control via SANE `scanimage` (macOS/Linux USB, e.g. Ricoh fi-8170).
+    Terminates `scanimage` immediately when stop_event is set or the generator closes.
+    """
+    scanimage, device = _resolve_sane_device(s)
+    done_event = threading.Event()
+    stderr_lines = []
+
+    def _stop_proc(proc):
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait(timeout=2)
+
+    with tempfile.TemporaryDirectory(prefix="booklet_scan_") as tmp:
+        pattern = str(Path(tmp) / "page_%05d.pnm")
+        cmd = build_sane_command(scanimage, device, pattern, s)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+        def _read_stderr():
+            try:
+                for line in proc.stderr:
+                    stderr_lines.append(line.rstrip("\n"))
+            except Exception:
+                pass
+
+        def _watch_stop():
+            while not done_event.is_set():
+                if stop_event.wait(0.1):
+                    _stop_proc(proc)
+                    return
+
+        t_err = threading.Thread(target=_read_stderr, daemon=True)
+        t_stop = threading.Thread(target=_watch_stop, daemon=True)
+        t_err.start()
+        t_stop.start()
+
+        pages_seen = 0
+        completed = False
+        try:
+            for line in proc.stdout:
+                if stop_event.is_set():
+                    break
+                p = Path(line.strip())
+                if not p.name or not p.is_file():
+                    continue
+                img = imread_any(p)
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                if img is None:
+                    continue
+                pages_seen += 1
+                yield None, img
+            completed = True
+        finally:
+            done_event.set()
+            _stop_proc(proc)
+            if proc.stdout:
+                proc.stdout.close()
+            t_err.join(timeout=2)
+            if proc.stderr:
+                proc.stderr.close()
+            proc.wait(timeout=2)
+
+        if completed and not stop_event.is_set():
+            err = _format_sane_error("\n".join(stderr_lines), proc.returncode, pages_seen)
+            if err:
+                raise RuntimeError(err)
+
+
+def _open_source_manager(twain):
+    """Open the TWAIN Data Source Manager, choosing the DLL that matches Python's bitness."""
+    import os
+    import struct
+    bits = struct.calcsize("P") * 8
+    win = os.environ.get("WINDIR", r"C:\Windows")
+    # On 64-bit Windows: System32 holds the 64-bit DLL, SysWOW64 the 32-bit one.
+    # A 32-bit Python on 64-bit Windows sees SysWOW64 as "System32", so check both.
+    folders = [os.path.join(win, "System32"), os.path.join(win, "SysWOW64")]
+    candidates = [None] + [os.path.join(f, "twaindsm.dll") for f in folders]
+    errors = []
+    for dll in candidates:
+        try:
+            if dll is None:
+                return twain.SourceManager(0)
+            if os.path.exists(dll):
+                return twain.SourceManager(0, dsm_name=dll)
+        except Exception as e:
+            errors.append(f"{dll or 'default'}: {e}")
+    raise RuntimeError(f"Could not load twaindsm.dll for {bits}-bit Python. Tried: "
+                       + " | ".join(errors))
+
+
+def twain_pages(stop_event, dpi=200):
+    """
+    Direct scanner control (Windows, needs `pip install pytwain` and the scanner's TWAIN driver).
+    The feeder is cancelled the moment the generator is closed -> real "scan stops".
+    NOTE: capabilities differ between vendors; validate against your scanner.
+    """
+    import io
+    import twain
+    from PIL import Image
+    sm = _open_source_manager(twain)
+    ss = sm.open_source()
+    try:
+        for cap, typ, val in [(twain.CAP_FEEDERENABLED, twain.TWTY_BOOL, True),
+                              (twain.CAP_DUPLEXENABLED, twain.TWTY_BOOL, True),
+                              (twain.ICAP_XRESOLUTION, twain.TWTY_FIX32, float(dpi)),
+                              (twain.ICAP_YRESOLUTION, twain.TWTY_FIX32, float(dpi))]:
+            try:
+                ss.set_capability(cap, typ, val)
+            except Exception:
+                pass
+        ss.request_acquire(False, False)
+        while not stop_event.is_set():
+            if not ss.get_image_info():
+                break
+            handle, more = ss.xfer_image_natively()
+            bmp = twain.dib_to_bm_file(handle)
+            rgb = np.array(Image.open(io.BytesIO(bmp)).convert("RGB"))
+            yield None, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            if not more:
+                break
+    finally:
+        try:
+            ss.cancel_pending_transfers()
+        except Exception:
+            pass
+        ss.close()
+        sm.close()
