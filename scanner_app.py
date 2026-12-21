@@ -17,10 +17,10 @@ import cv2
 from PIL import Image, ImageTk
 
 from scanner_core import (DPI_OPTIONS, FORMATS, PAGE_SIZES, SANE_MODES,
-                          BookletBatcher, ScanError, Settings, clean_student,
-                          find_scanimage, folder_pages, imread_any, list_sane_devices,
-                          list_twain_devices, parse_pageno, read_all, read_roi, sane_pages,
-                          scan_one_sample, twain_pages)
+                          BookletBatcher, ScanError, Settings, barcode_rotation,
+                          clean_student, find_scanimage, folder_pages, imread_any,
+                          list_sane_devices, list_twain_devices, parse_pageno, read_all,
+                          read_roi, sane_pages, scan_one_sample, twain_pages)
 
 try:
     import winsound
@@ -214,8 +214,12 @@ class App(tk.Tk):
                         variable=self._var("sane_duplex", tk.BooleanVar)).pack(side="left")
         ttk.Checkbutton(chk_row, text="Double-feed stop",
                         variable=self._var("double_feed_stop", tk.BooleanVar)).pack(side="left", padx=8)
-        ttk.Checkbutton(chk_row, text="Deskew",
-                        variable=self._var("deskew", tk.BooleanVar)).pack(side="left")
+        chk_row2 = ttk.Frame(sc)
+        chk_row2.grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(chk_row2, text="Auto-orient (rotate)",
+                        variable=self._var("auto_orient", tk.BooleanVar)).pack(side="left")
+        ttk.Checkbutton(chk_row2, text="Deskew",
+                        variable=self._var("deskew", tk.BooleanVar)).pack(side="left", padx=8)
 
         # --- barcode
         bc = ttk.LabelFrame(left, text="Barcodes", padding=8)
@@ -452,7 +456,7 @@ class App(tk.Tk):
         for b in found:
             pos = b.position
             out.append(f"  type={b.format.name:<10} text={b.text!r}  at x={pos.top_left.x / w:.2f} "
-                       f"y={pos.top_left.y / h:.2f}")
+                       f"y={pos.top_left.y / h:.2f}  rot={barcode_rotation(b)}°")
         raw = read_roi(img, self.s.student_roi, self.s.student_format)
         out += ["", "=== Student area ===",
                 f"  raw text : {raw!r}", f"  file name: {clean_student(raw, self.s)!r}"]
@@ -557,6 +561,10 @@ class App(tk.Tk):
             photo, _ = to_photo(img, 260, 460)
             self.preview.config(image=photo, width=0)
             self.preview.image = photo
+            if ev.get("rotated"):
+                self.say(f"  auto-rotated page {ev['count']} by {ev['rotated']}° CW")
+            if ev.get("deskewed"):
+                self.say(f"  deskewed page {ev['count']} by {ev['deskewed']:+.1f}°")
             for w in ev["warnings"]:
                 self.say("  ! " + w, "warn")
             if "saved_as" in ev:

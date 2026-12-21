@@ -144,6 +144,7 @@ class Settings:
     page_size: str = "A4"
     double_feed_stop: bool = True
     deskew: bool = True
+    auto_orient: bool = True
     # areas are fractions of the page: [x, y, width, height]
     student_roi: list = field(default_factory=lambda: [0.10, 0.05, 0.50, 0.12])
     pageno_roi: list = field(default_factory=lambda: [0.70, 0.00, 0.30, 0.08])
@@ -257,12 +258,113 @@ def safe_name(txt):
     return re.sub(r'[\\/:*?"<>|\s]+', "_", txt) or "unknown"
 
 
+# ------------------------------------------------------------------ orientation & deskew
+_CV_ROTATE = {
+    90: cv2.ROTATE_90_CLOCKWISE,
+    180: cv2.ROTATE_180,
+    270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+}
+
+
+def rotate_cw(img, deg):
+    """Rotate image clockwise by 0, 90, 180, or 270 degrees."""
+    code = _CV_ROTATE.get(int(deg) % 360)
+    return img if code is None else cv2.rotate(img, code)
+
+
+def barcode_rotation(b):
+    """Return barcode rotation in degrees (compatible across zxing-cpp versions)."""
+    return int(getattr(b, "rotation", getattr(b, "orientation", 0)) or 0)
+
+
+def _cardinal_fix_cw(b):
+    """Clockwise angle (0/90/180/270) needed to bring barcode b upright."""
+    snapped = (round(barcode_rotation(b) / 90.0) * 90) % 360
+    return (-snapped) % 360
+
+
+def deskew_page(img, max_angle=15.0, min_angle=0.7):
+    """
+    Straighten a slightly tilted scanned page (works on TWAIN, Watch folder, and SANE).
+    Leaves already-straight pages untouched. Returns (image, applied_angle_degrees).
+    """
+    h, w = img.shape[:2]
+    if min(h, w) < 100:
+        return img, 0.0
+    scale = min(1.0, 1000.0 / max(h, w))
+    small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1.0 else img
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+    _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    bh, bw_w = bw.shape[:2]
+    my, mx = max(2, int(bh * 0.03)), max(2, int(bw_w * 0.03))
+    inner = bw[my:bh - my, mx:bw_w - mx]
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 1))
+    merged = cv2.dilate(inner, kernel, iterations=1)
+    # Canny collapses thick dilated blocks (e.g. barcodes) to their outer edges,
+    # avoiding spurious diagonal chords inside solid rectangles.
+    edges = cv2.Canny(merged, 50, 150)
+    lines = cv2.HoughLinesP(
+        edges, 1, np.pi / 720, threshold=80,
+        minLineLength=max(40, int(inner.shape[1] * 0.15)),
+        maxLineGap=20,
+    )
+    if lines is None or len(lines) < 3:
+        return img, 0.0
+    angles = []
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
+        dx, dy = x2 - x1, y2 - y1
+        if dx == 0:
+            continue
+        ang = float(np.degrees(np.arctan2(dy, dx)))
+        if ang > 90:
+            ang -= 180
+        elif ang < -90:
+            ang += 180
+        if abs(ang) <= max_angle:
+            angles.append(ang)
+    if len(angles) < 3:
+        return img, 0.0
+    med = float(np.median(angles))
+    mad = float(np.median([abs(a - med) for a in angles]))
+    if mad > 1.5 or abs(med) < min_angle or abs(med) > max_angle:
+        return img, 0.0
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), med, 1.0)
+    rotated = cv2.warpAffine(
+        img, M, (w, h),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(255, 255, 255),
+    )
+    return rotated, med
+
+
+def _hint_rotations(img, fmt="Any"):
+    """Suggest likely upright CW rotations (90/180/270) from barcodes anywhere on the page."""
+    h, w = img.shape[:2]
+    scale = min(1.0, 1800.0 / max(h, w))
+    probe = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1.0 else img
+    hints = []
+    try:
+        found = read_all(probe, fmt)
+    except Exception:
+        found = []
+    for b in found:
+        fix = _cardinal_fix_cw(b)
+        if fix in (90, 180, 270) and fix not in hints:
+            hints.append(fix)
+    for fallback in (180, 90, 270):
+        if fallback not in hints:
+            hints.append(fallback)
+    return hints
+
+
 # ------------------------------------------------------------------ the state machine
 class BookletBatcher:
     def __init__(self, s: Settings):
         self.s = s
         self.student = None
         self.pages = []
+        self.booklet_rotation = 0
         self.saved = 0
         self.total_pages = 0
         Path(s.out_dir).mkdir(parents=True, exist_ok=True)
@@ -272,15 +374,81 @@ class BookletBatcher:
     def count(self):
         return len(self.pages)
 
+    def _orient_first_page(self, img):
+        """Return (oriented_img, raw_student, student, applied_rot_deg)."""
+        s = self.s
+        raw = read_roi(img, s.student_roi, s.student_format)
+        stu = clean_student(raw, s)
+        if stu or not s.auto_orient:
+            return img, raw, stu, 0
+
+        best = None
+        for deg in _hint_rotations(img, s.student_format):
+            cand = rotate_cw(img, deg)
+            r = read_roi(cand, s.student_roi, s.student_format)
+            st = clean_student(r, s)
+            if not st:
+                continue
+            if not s.check_page_numbers:
+                return cand, r, st, deg
+            rp = read_roi(cand, s.pageno_roi, s.pageno_format)
+            pn = parse_pageno(rp, s)
+            if pn == 1:
+                return cand, r, st, deg
+            if best is None:
+                best = (cand, r, st, deg)
+        return best if best is not None else (img, raw, stu, 0)
+
+    def _orient_inner_page(self, img, expected):
+        """Apply booklet orientation and fix individually rotated/flipped inner pages."""
+        s = self.s
+        if not s.auto_orient:
+            raw = read_roi(img, s.student_roi, s.student_format)
+            return img, raw, 0
+
+        base_deg = self.booklet_rotation % 360
+        cur = rotate_cw(img, base_deg)
+        raw_s = read_roi(cur, s.student_roi, s.student_format)
+        if raw_s:
+            return cur, raw_s, base_deg
+
+        # Fast path: page-number barcode already readable at booklet's orientation
+        if s.check_page_numbers:
+            rp = read_roi(cur, s.pageno_roi, s.pageno_format)
+            if parse_pageno(rp, s) == expected:
+                return cur, None, base_deg
+
+        # Fallback: check 180/90/270 relative to booklet orientation for flipped pages
+        # or an upside-down early student barcode (missing-page error).
+        alt_pageno = None
+        for rel in (180, 90, 270):
+            cand = rotate_cw(cur, rel)
+            rs = read_roi(cand, s.student_roi, s.student_format)
+            if clean_student(rs, s):
+                return cand, rs, (base_deg + rel) % 360
+            if s.check_page_numbers:
+                rp = read_roi(cand, s.pageno_roi, s.pageno_format)
+                pn = parse_pageno(rp, s)
+                if pn == expected:
+                    return cand, None, (base_deg + rel) % 360
+                if pn is not None and alt_pageno is None:
+                    alt_pageno = (cand, None, (base_deg + rel) % 360)
+        return alt_pageno if alt_pageno is not None else (cur, None, base_deg)
+
     def feed(self, img):
         """Process one page. Returns a dict of events; raises ScanError to stop."""
         s = self.s
         self.total_pages += 1
         ev = {"warnings": []}
-        raw_student = read_roi(img, s.student_roi, s.student_format)
-        student = clean_student(raw_student, s)
+        if s.deskew:
+            img, skew = deskew_page(img)
+            if abs(skew) >= 0.7:
+                ev["deskewed"] = skew
 
         if self.student is None:                       # expecting a FIRST page
+            img, raw_student, student, rot_deg = self._orient_first_page(img)
+            if rot_deg:
+                ev["rotated"] = rot_deg
             if not student:
                 self._dump_error(img)
                 why = (f"found '{raw_student}' but it is invalid"
@@ -289,8 +457,12 @@ class BookletBatcher:
                     f"Expected first page of a new booklet, but {why} in the student area. "
                     f"(extra page, page out of order, or unreadable barcode)")
             self.student, self.pages = student, [img]
+            self.booklet_rotation = rot_deg
             self._check_pageno(img, 1, ev)
         else:                                          # inside a booklet
+            img, raw_student, rot_deg = self._orient_inner_page(img, self.count + 1)
+            if rot_deg:
+                ev["rotated"] = rot_deg
             if raw_student:                            # barcode arrived too early
                 n, cur = self.count, self.student
                 self._dump_error(img)
@@ -335,7 +507,7 @@ class BookletBatcher:
             i += 1
         write_pdf(self.pages, path, self.s)
         self.saved += 1
-        self.student, self.pages = None, []
+        self.student, self.pages, self.booklet_rotation = None, [], 0
         return path.name, dup
 
     def _dump_error(self, img):
@@ -346,7 +518,7 @@ class BookletBatcher:
         if pages:
             tag = safe_name(self.student or "unknown")
             write_pdf(pages, Path(self.s.error_dir) / f"{tag}_{int(time.time())}_INCOMPLETE.pdf", self.s)
-        self.student, self.pages = None, []
+        self.student, self.pages, self.booklet_rotation = None, [], 0
 
     def abort_partial(self):
         """User pressed Stop in the middle of a booklet."""
