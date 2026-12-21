@@ -1,0 +1,19 @@
+# Python
+.venv/
+.venv-win/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# PyInstaller / Inno Setup outputs
+build/
+dist/
+windows/output/
+
+# Local test scans & macOS files
+sample_page.png
+.DS_Store
+
+# Optional locally dropped proprietary vendor drivers (do not commit)
+windows/drivers/*
+!windows/drivers/README.txt

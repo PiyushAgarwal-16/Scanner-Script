@@ -538,24 +538,38 @@ def _open_source_manager(twain):
                 return twain.SourceManager(0, dsm_name=dll)
         except Exception as e:
             errors.append(f"{dll or 'default'}: {e}")
-    raise RuntimeError(f"Could not load twaindsm.dll for {bits}-bit Python. Tried: "
-                       + " | ".join(errors))
+    raise RuntimeError(
+        f"Could not load twaindsm.dll for {bits}-bit Python. Tried: "
+        + " | ".join(errors)
+        + ". On 64-bit Windows, install the 64-bit TWAIN DSM (https://github.com/twain/twain-dsm/releases) "
+        + "and your scanner's 64-bit TWAIN driver (for Ricoh fi-8170: PaperStream IP (TWAIN x64)). "
+        + "Or run windows\\setup_drivers.ps1 / use Watch folder mode (e.g., with PaperStream Capture or NAPS2)."
+    )
 
 
-def twain_pages(stop_event, dpi=200):
+def twain_pages(stop_event, dpi=200, duplex=True):
     """
-    Direct scanner control (Windows, needs `pip install pytwain` and the scanner's TWAIN driver).
+    Direct scanner control (Windows, needs `pip install pytwain` and a matching-bitness TWAIN driver).
     The feeder is cancelled the moment the generator is closed -> real "scan stops".
     NOTE: capabilities differ between vendors; validate against your scanner.
     """
     import io
+    import struct
     import twain
     from PIL import Image
+    bits = struct.calcsize("P") * 8
     sm = _open_source_manager(twain)
-    ss = sm.open_source()
+    ss = None
     try:
+        ss = sm.open_source()
+        if ss is None:
+            raise RuntimeError(
+                f"No {bits}-bit TWAIN scanner was selected or found. "
+                "Verify a matching TWAIN driver is installed (for Ricoh fi-8170 on 64-bit app: "
+                "PaperStream IP (TWAIN x64)), or use Watch folder mode."
+            )
         for cap, typ, val in [(twain.CAP_FEEDERENABLED, twain.TWTY_BOOL, True),
-                              (twain.CAP_DUPLEXENABLED, twain.TWTY_BOOL, True),
+                              (twain.CAP_DUPLEXENABLED, twain.TWTY_BOOL, bool(duplex)),
                               (twain.ICAP_XRESOLUTION, twain.TWTY_FIX32, float(dpi)),
                               (twain.ICAP_YRESOLUTION, twain.TWTY_FIX32, float(dpi))]:
             try:
@@ -573,9 +587,16 @@ def twain_pages(stop_event, dpi=200):
             if not more:
                 break
     finally:
+        if ss is not None:
+            try:
+                ss.cancel_pending_transfers()
+            except Exception:
+                pass
+            try:
+                ss.close()
+            except Exception:
+                pass
         try:
-            ss.cancel_pending_transfers()
+            sm.close()
         except Exception:
             pass
-        ss.close()
-        sm.close()

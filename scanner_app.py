@@ -4,6 +4,7 @@ Run:  python scanner_app.py
 """
 import queue
 import shutil
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -234,6 +235,9 @@ class App(tk.Tk):
         self.btn_sample.pack(fill="x", pady=2)
         ttk.Button(tools, text="Set barcode areas...", command=self.open_picker).pack(fill="x", pady=2)
         ttk.Button(tools, text="Test decode on an image...", command=self.test_decode).pack(fill="x", pady=2)
+        if sys.platform == "win32":
+            ttk.Button(tools, text="Check / Install Scanner Drivers...",
+                       command=self.open_driver_helper).pack(fill="x", pady=2)
 
         self.btn_start = ttk.Button(left, text="START SCAN", command=self.start)
         self.btn_start.pack(fill="x", pady=(10, 2), ipady=8)
@@ -321,6 +325,28 @@ class App(tk.Tk):
 
         threading.Thread(target=_work, daemon=True).start()
 
+    def open_driver_helper(self):
+        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        candidates = [
+            Path(sys.executable).resolve().parent / "windows" / "setup_drivers.ps1",
+            base / "windows" / "setup_drivers.ps1",
+            Path(__file__).resolve().parent / "windows" / "setup_drivers.ps1",
+        ]
+        script = next((p for p in candidates if p.is_file()), None)
+        if script is None:
+            messagebox.showerror(
+                "Driver helper missing",
+                "Could not find windows\\setup_drivers.ps1. See INSTRUCTIONS.md for driver download links.",
+            )
+            return
+        try:
+            subprocess.Popen(
+                ["powershell.exe", "-ExecutionPolicy", "Bypass", "-NoExit", "-File", str(script)],
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+            )
+        except OSError as e:
+            messagebox.showerror("Error", f"Could not launch driver setup helper: {e}")
+
     def open_picker(self):
         self.collect()
         if not self.sample_path:
@@ -405,7 +431,7 @@ class App(tk.Tk):
             elif s.source == "sane":
                 gen = sane_pages(self.stop_event, s)
             else:
-                gen = twain_pages(self.stop_event, s.dpi)
+                gen = twain_pages(self.stop_event, s.dpi, duplex=s.sane_duplex)
             for path, img in gen:
                 try:
                     ev = batcher.feed(img)
