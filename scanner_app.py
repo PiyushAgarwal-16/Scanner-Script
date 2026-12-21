@@ -6,6 +6,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -125,6 +126,7 @@ class App(tk.Tk):
         self.sample_path = None
         self.vars = {}
         self.device_map = {}
+        self._detecting = False
         self._build()
         self.after(100, self.poll)
         if self.s.source in ("sane", "twain"):
@@ -171,8 +173,11 @@ class App(tk.Tk):
         sv = self._var("source")
         ttk.Radiobutton(m, text="TWAIN", variable=sv, value="twain",
                         command=self.on_source_change).pack(side="left")
-        ttk.Radiobutton(m, text="SANE (USB)", variable=sv, value="sane",
-                        command=self.on_source_change).pack(side="left", padx=6)
+        rb_sane = ttk.Radiobutton(m, text="SANE (USB)", variable=sv, value="sane",
+                                  command=self.on_source_change)
+        rb_sane.pack(side="left", padx=6)
+        if sys.platform == "win32" and not find_scanimage():
+            rb_sane.config(state="disabled")
         ttk.Radiobutton(m, text="Watch folder", variable=sv, value="folder",
                         command=self.on_source_change).pack(side="left")
         self._folder_row(job, "Scanner saves to", "watch_dir", 2)
@@ -330,6 +335,9 @@ class App(tk.Tk):
                 )
             return
         if src == "twain":
+            if self._detecting:
+                return
+            self._detecting = True
             self.say("Detecting TWAIN scanners (64-bit & 32-bit)...")
 
             def _work_twain():
@@ -345,12 +353,23 @@ class App(tk.Tk):
                     "scanimage not found. On macOS, install sane-backends via `brew install sane-backends`.",
                 )
             return
+        if self._detecting:
+            return
+        self._detecting = True
         self.say("Detecting USB scanners (SANE)...")
 
         def _work():
             self.q.put(("devices", "sane", list_sane_devices(), quiet))
 
         threading.Thread(target=_work, daemon=True).start()
+
+    def _sample_dest_path(self):
+        if self.s.out_dir and Path(self.s.out_dir).is_dir():
+            return Path(self.s.out_dir) / "sample_page.png"
+        docs = Path.home() / "Documents"
+        if docs.is_dir():
+            return docs / "AnswerBookletScanner_sample.png"
+        return Path(tempfile.gettempdir()) / "booklet_sample_page.png"
 
     def scan_sample(self):
         self.collect()
@@ -370,7 +389,7 @@ class App(tk.Tk):
         self.btn_sample.config(state="disabled")
         self.btn_start.config(state="disabled")
         self.set_status("SCANNING SAMPLE...", "#e6f4ea", "#0a7a2f")
-        sample_dest = Path(__file__).resolve().parent / "sample_page.png"
+        sample_dest = self._sample_dest_path()
         self.say("Scanning 1 front-side sample sheet...")
 
         def _work():
@@ -422,6 +441,9 @@ class App(tk.Tk):
             return
         self.sample_path = p
         img = imread_any(p)
+        if img is None:
+            messagebox.showerror("Error", f"Cannot open image: {p}")
+            return
         h, w = img.shape[:2]
         out = [f"Image: {Path(p).name}  ({w}x{h}px)\n", "=== ALL barcodes found anywhere on the page ==="]
         found = read_all(img, "Any")
@@ -488,7 +510,10 @@ class App(tk.Tk):
             elif s.source == "sane":
                 gen = sane_pages(self.stop_event, s)
             else:
-                gen = twain_pages(self.stop_event, s.dpi, duplex=s.sane_duplex, device=s.twain_device)
+                gen = twain_pages(
+                    self.stop_event, s.dpi, duplex=s.sane_duplex,
+                    device=s.twain_device, mode=s.sane_mode, page_size=s.page_size,
+                )
             for path, img in gen:
                 try:
                     ev = batcher.feed(img)
@@ -554,6 +579,7 @@ class App(tk.Tk):
                      f"Stopped. {item[1]} pages of an unfinished booklet were put in the error folder - rescan it.",
                      "warn")
         elif kind == "devices":
+            self._detecting = False
             _, mode, devices, quiet = item
             if mode != self.vars["source"].get():
                 return
