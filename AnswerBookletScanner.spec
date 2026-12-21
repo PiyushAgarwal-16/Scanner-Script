@@ -21,7 +21,7 @@ hiddenimports = [
     "twain",
 ]
 
-for pkg in ("zxingcpp", "img2pdf", "pikepdf", "lxml", "cv2"):
+for pkg in ("customtkinter", "darkdetect", "zxingcpp", "img2pdf", "pikepdf", "lxml", "cv2"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

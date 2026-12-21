@@ -3,5 +3,6 @@ zxing-cpp
 img2pdf
 pillow
 numpy
+customtkinter
 pytwain; sys_platform == "win32"  # optional, only for direct TWAIN mode on Windows
 # Direct macOS/Linux USB scanning (e.g. Ricoh fi-8170) uses sane-backends (`brew install sane-backends`).
