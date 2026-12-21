@@ -14,6 +14,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Python 3.12 (x86) for 32-bit TWAIN bridge
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x86"
+
+      - name: Build 32-bit TWAIN bridge helper
+        run: |
+          python -c "import struct; bits = struct.calcsize('P')*8; print('Bridge Python bits:', bits); assert bits == 32"
+          python -m pip install --upgrade pip
+          pip install pytwain pyinstaller
+          pyinstaller --onefile --console --hidden-import twain --name twain_bridge_x86 --specpath build_x86 --workpath build_x86 --distpath windows windows/twain_bridge_x86.py
+          python -c "import subprocess, json; out = subprocess.check_output(['windows/twain_bridge_x86.exe', '--list'], text=True); print('Bridge --list output:', out); assert isinstance(json.loads(out), list)"
+
       - name: Set up Python 3.12 (x64)
         uses: actions/setup-python@v5
         with:
@@ -36,6 +50,7 @@ jobs:
         run: |
           if (!(Test-Path "dist\AnswerBookletScanner\AnswerBookletScanner.exe")) { throw "Missing AnswerBookletScanner.exe" }
           if (!(Test-Path "dist\AnswerBookletScanner\_internal\windows\setup_drivers.ps1")) { throw "Missing bundled setup_drivers.ps1" }
+          if (!(Test-Path "dist\AnswerBookletScanner\_internal\windows\twain_bridge_x86.exe")) { throw "Missing bundled twain_bridge_x86.exe" }
           powershell -ExecutionPolicy Bypass -File "windows\setup_drivers.ps1" -CheckOnly -NonInteractive
 
       - name: Install Inno Setup 6

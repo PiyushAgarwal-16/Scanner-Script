@@ -38,10 +38,10 @@ Source: "drivers\*"; DestDir: "{app}\windows\drivers"; Flags: ignoreversion recu
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
-Name: "{group}\Check / Install Scanner Drivers"; Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -NoExit -File ""{app}\windows\setup_drivers.ps1"""
+Name: "{group}\Check and Install Scanner Drivers"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-ExecutionPolicy Bypass -NoExit -File ""{app}\windows\setup_drivers.ps1"""
 Name: "{group}\Setup Instructions"; Filename: "{app}\INSTRUCTIONS.md"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-ExecutionPolicy Bypass -NoExit -File ""{app}\windows\setup_drivers.ps1"""; Description: "Check and install scanner drivers (Ricoh fi-8170 / common brands)"; Flags: postinstall shellexec waituntilterminated skipifsilent
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-ExecutionPolicy Bypass -NoExit -File ""{app}\windows\setup_drivers.ps1"""; Description: "Check and install scanner drivers (Ricoh fi-8170 / common brands)"; Flags: postinstall runascurrentuser waituntilterminated skipifsilent
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

@@ -12,6 +12,9 @@ datas = [
     ("INSTRUCTIONS.md", "."),
     (os.path.join("windows", "setup_drivers.ps1"), "windows"),
 ]
+bridge_exe = os.path.join("windows", "twain_bridge_x86.exe")
+if os.path.isfile(bridge_exe):
+    datas.append((bridge_exe, "windows"))
 binaries = []
 hiddenimports = [
     "PIL._tkinter_finder",

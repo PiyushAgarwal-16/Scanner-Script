@@ -7,8 +7,10 @@ __pycache__/
 
 # PyInstaller / Inno Setup outputs
 build/
+build_x86/
 dist/
 windows/output/
+windows/twain_bridge_x86.exe
 
 # Local test scans & macOS files
 sample_page.png

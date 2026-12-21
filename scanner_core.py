@@ -50,7 +50,24 @@ def find_scanimage():
 
 
 def default_source():
-    return "sane" if (sys.platform != "win32" and find_scanimage()) else "folder"
+    if sys.platform == "win32":
+        return "twain"
+    return "sane" if find_scanimage() else "folder"
+
+
+def find_twain_bridge():
+    """Return path to the bundled 32-bit twain_bridge_x86.exe helper on Windows."""
+    candidates = [
+        Path(sys.executable).resolve().parent / "windows" / "twain_bridge_x86.exe",
+        Path(__file__).resolve().parent / "windows" / "twain_bridge_x86.exe",
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.insert(1, Path(meipass) / "windows" / "twain_bridge_x86.exe")
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return None
 
 
 def list_sane_devices(timeout=15):
@@ -93,6 +110,7 @@ class Settings:
     error_dir: str = ""
     # SANE direct scanner options (macOS/Linux USB scanners such as Ricoh fi-8170)
     sane_device: str = ""
+    twain_device: str = ""
     sane_duplex: bool = True
     sane_mode: str = "Color"
     page_size: str = "A4"
@@ -408,6 +426,24 @@ def _format_sane_error(stderr_text, returncode, pages_seen):
 
 def scan_one_sample(s: Settings, out_path):
     """Scan the front side of a single sheet to out_path (PNG) for barcode calibration."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if s.source == "twain":
+        stop = threading.Event()
+        gen = twain_pages(stop, s.dpi, duplex=False, device=s.twain_device, max_pages=1)
+        try:
+            _, img = next(gen)
+        except StopIteration:
+            raise RuntimeError("No sample page was scanned. Check that a sheet is loaded in the ADF.")
+        finally:
+            stop.set()
+            gen.close()
+        ok, buf = cv2.imencode(".png", img)
+        if not ok:
+            raise RuntimeError("Could not encode the scanned sample image.")
+        out_path.write_bytes(buf.tobytes())
+        return out_path
+
     scanimage, device = _resolve_sane_device(s)
     with tempfile.TemporaryDirectory(prefix="booklet_sample_") as tmp:
         pattern = str(Path(tmp) / "sample_%05d.pnm")
@@ -421,8 +457,6 @@ def scan_one_sample(s: Settings, out_path):
         img = imread_any(files[0])
         if img is None:
             raise RuntimeError("Could not decode the scanned sample image.")
-        out_path = Path(out_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
         ok, buf = cv2.imencode(".png", img)
         if not ok:
             raise RuntimeError("Could not encode the scanned sample image.")
@@ -547,12 +581,196 @@ def _open_source_manager(twain):
     )
 
 
-def twain_pages(stop_event, dpi=200, duplex=True):
-    """
-    Direct scanner control (Windows, needs `pip install pytwain` and a matching-bitness TWAIN driver).
-    The feeder is cancelled the moment the generator is closed -> real "scan stops".
-    NOTE: capabilities differ between vendors; validate against your scanner.
-    """
+def _list_twain64_sources():
+    try:
+        import twain
+    except Exception:
+        return []
+    sm = None
+    try:
+        sm = _open_source_manager(twain)
+        raw = getattr(sm, "source_list", None)
+        if raw is None:
+            raw = sm.GetSourceList()
+        return [str(x).strip() for x in (raw or []) if str(x).strip()]
+    except Exception:
+        return []
+    finally:
+        if sm is not None:
+            try:
+                sm.close()
+            except Exception:
+                pass
+
+
+def _list_twain32_sources():
+    bridge = find_twain_bridge()
+    if not bridge:
+        return []
+    try:
+        res = subprocess.run(
+            [bridge, "--list"],
+            capture_output=True, text=True, timeout=20, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        data = json.loads((res.stdout or "[]").strip() or "[]")
+        if isinstance(data, list):
+            return [str(x).strip() for x in data if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def list_twain_devices():
+    """Return list of (device_id, label) tuples for both 64-bit and 32-bit TWAIN drivers."""
+    devices = []
+    seen = set()
+    for name in _list_twain64_sources():
+        dev_id = f"64:{name}"
+        if dev_id not in seen:
+            seen.add(dev_id)
+            devices.append((dev_id, f"{name} [64-bit]"))
+    for name in _list_twain32_sources():
+        dev_id = f"32:{name}"
+        if dev_id not in seen:
+            seen.add(dev_id)
+            devices.append((dev_id, f"{name} [32-bit]"))
+    devices.sort(key=lambda item: (0 if "fi-8170" in item[0].lower() else 1, item[1].lower()))
+    return devices
+
+
+def _twain32_pages(stop_event, dpi=200, duplex=True, source_name="", max_pages=0):
+    bridge = find_twain_bridge()
+    if not bridge:
+        raise RuntimeError(
+            "32-bit TWAIN bridge (windows\\twain_bridge_x86.exe) was not found. "
+            "Install a 64-bit TWAIN driver (e.g. PaperStream IP (TWAIN x64)) or use Watch folder mode."
+        )
+    done_event = threading.Event()
+    bridge_err = None
+    stderr_lines = []
+
+    def _stop_proc(proc):
+        if proc.poll() is not None:
+            return
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.write("STOP\n")
+                proc.stdin.flush()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait(timeout=2)
+
+    with tempfile.TemporaryDirectory(prefix="booklet_twain32_") as tmp:
+        cmd = [
+            bridge, "--scan",
+            "--out-dir", tmp,
+            "--dpi", str(int(dpi)),
+            "--duplex", "1" if duplex else "0",
+        ]
+        if source_name:
+            cmd += ["--source", source_name]
+        if max_pages:
+            cmd += ["--max-pages", str(int(max_pages))]
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+        def _read_stderr():
+            try:
+                for line in proc.stderr:
+                    stderr_lines.append(line.rstrip("\n"))
+            except Exception:
+                pass
+
+        def _watch_stop():
+            while not done_event.is_set():
+                if stop_event.wait(0.1):
+                    _stop_proc(proc)
+                    return
+
+        t_err = threading.Thread(target=_read_stderr, daemon=True)
+        t_stop = threading.Thread(target=_watch_stop, daemon=True)
+        t_err.start()
+        t_stop.start()
+
+        pages_seen = 0
+        completed = False
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if line.startswith("PAGE "):
+                    if stop_event.is_set():
+                        break
+                    p = Path(line[5:].strip())
+                    if not p.is_file():
+                        continue
+                    img = imread_any(p)
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+                    if img is None:
+                        continue
+                    pages_seen += 1
+                    yield None, img
+                    if max_pages and pages_seen >= max_pages:
+                        break
+                elif line.startswith("ERR "):
+                    bridge_err = line[4:].strip()
+                    break
+                elif line.startswith("DONE "):
+                    break
+            completed = True
+        finally:
+            done_event.set()
+            _stop_proc(proc)
+            for stream in (proc.stdin, proc.stdout):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            t_err.join(timeout=2)
+            if proc.stderr:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            proc.wait(timeout=2)
+
+        if completed and not stop_event.is_set():
+            if bridge_err:
+                raise RuntimeError(bridge_err)
+            if proc.returncode not in (0, None):
+                detail = "\n".join(stderr_lines).strip()
+                raise RuntimeError(detail or f"32-bit TWAIN helper exited with code {proc.returncode}.")
+
+
+def _twain64_pages(stop_event, dpi=200, duplex=True, source_name="", max_pages=0):
     import io
     import struct
     import twain
@@ -560,13 +778,14 @@ def twain_pages(stop_event, dpi=200, duplex=True):
     bits = struct.calcsize("P") * 8
     sm = _open_source_manager(twain)
     ss = None
+    count = 0
     try:
-        ss = sm.open_source()
+        ss = sm.open_source(source_name) if source_name else sm.open_source()
         if ss is None:
             raise RuntimeError(
                 f"No {bits}-bit TWAIN scanner was selected or found. "
-                "Verify a matching TWAIN driver is installed (for Ricoh fi-8170 on 64-bit app: "
-                "PaperStream IP (TWAIN x64)), or use Watch folder mode."
+                "Click 'Detect' in TWAIN mode to pick an installed 32-bit or 64-bit scanner, "
+                "or use Watch folder mode."
             )
         for cap, typ, val in [(twain.CAP_FEEDERENABLED, twain.TWTY_BOOL, True),
                               (twain.CAP_DUPLEXENABLED, twain.TWTY_BOOL, bool(duplex)),
@@ -581,9 +800,22 @@ def twain_pages(stop_event, dpi=200, duplex=True):
             if not ss.get_image_info():
                 break
             handle, more = ss.xfer_image_natively()
-            bmp = twain.dib_to_bm_file(handle)
+            try:
+                bmp = twain.dib_to_bm_file(handle)
+            finally:
+                for fn_name in ("global_handle_free", "GlobalHandleFree"):
+                    fn = getattr(twain, fn_name, None)
+                    if fn is not None:
+                        try:
+                            fn(handle)
+                        except Exception:
+                            pass
+                        break
             rgb = np.array(Image.open(io.BytesIO(bmp)).convert("RGB"))
+            count += 1
             yield None, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            if max_pages and count >= max_pages:
+                break
             if not more:
                 break
     finally:
@@ -600,3 +832,41 @@ def twain_pages(stop_event, dpi=200, duplex=True):
             sm.close()
         except Exception:
             pass
+
+
+def twain_pages(stop_event, dpi=200, duplex=True, device="", max_pages=0):
+    """
+    Direct scanner control on Windows.
+    Supports both 64-bit TWAIN drivers directly and 32-bit TWAIN drivers
+    (including Ricoh PaperStream IP "Fjicube") via windows\\twain_bridge_x86.exe.
+    """
+    dev = (device or "").strip()
+    if dev.startswith("32:"):
+        yield from _twain32_pages(stop_event, dpi=dpi, duplex=duplex,
+                                  source_name=dev[3:], max_pages=max_pages)
+        return
+    if dev.startswith("64:"):
+        yield from _twain64_pages(stop_event, dpi=dpi, duplex=duplex,
+                                  source_name=dev[3:], max_pages=max_pages)
+        return
+    if dev:
+        yield from _twain64_pages(stop_event, dpi=dpi, duplex=duplex,
+                                  source_name=dev, max_pages=max_pages)
+        return
+
+    # Auto-pick: prefer 64-bit if available, otherwise fall back to 32-bit bridge
+    sources64 = _list_twain64_sources()
+    if sources64:
+        yield from _twain64_pages(stop_event, dpi=dpi, duplex=duplex,
+                                  source_name=sources64[0], max_pages=max_pages)
+        return
+    sources32 = _list_twain32_sources()
+    if sources32:
+        preferred = sorted(sources32, key=lambda n: (0 if "fi-8170" in n.lower() else 1, n.lower()))[0]
+        yield from _twain32_pages(stop_event, dpi=dpi, duplex=duplex,
+                                  source_name=preferred, max_pages=max_pages)
+        return
+    raise RuntimeError(
+        "No 64-bit or 32-bit TWAIN scanner was detected. "
+        "Verify the scanner is connected, powered on, and its TWAIN driver is installed."
+    )

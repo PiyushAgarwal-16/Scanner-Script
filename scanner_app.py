@@ -18,8 +18,8 @@ from PIL import Image, ImageTk
 from scanner_core import (DPI_OPTIONS, FORMATS, PAGE_SIZES, SANE_MODES,
                           BookletBatcher, ScanError, Settings, clean_student,
                           find_scanimage, folder_pages, imread_any, list_sane_devices,
-                          parse_pageno, read_all, read_roi, sane_pages, scan_one_sample,
-                          twain_pages)
+                          list_twain_devices, parse_pageno, read_all, read_roi, sane_pages,
+                          scan_one_sample, twain_pages)
 
 try:
     import winsound
@@ -124,9 +124,10 @@ class App(tk.Tk):
         self.worker = None
         self.sample_path = None
         self.vars = {}
+        self.device_map = {}
         self._build()
         self.after(100, self.poll)
-        if self.s.source == "sane":
+        if self.s.source in ("sane", "twain"):
             self.after(200, lambda: self.detect_devices(quiet=True))
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -168,21 +169,27 @@ class App(tk.Tk):
         m = ttk.Frame(job)
         m.grid(row=1, column=1, sticky="w", padx=6)
         sv = self._var("source")
-        ttk.Radiobutton(m, text="SANE (USB)", variable=sv, value="sane").pack(side="left")
-        ttk.Radiobutton(m, text="Watch folder", variable=sv, value="folder").pack(side="left", padx=6)
-        ttk.Radiobutton(m, text="TWAIN", variable=sv, value="twain").pack(side="left")
+        ttk.Radiobutton(m, text="TWAIN", variable=sv, value="twain",
+                        command=self.on_source_change).pack(side="left")
+        ttk.Radiobutton(m, text="SANE (USB)", variable=sv, value="sane",
+                        command=self.on_source_change).pack(side="left", padx=6)
+        ttk.Radiobutton(m, text="Watch folder", variable=sv, value="folder",
+                        command=self.on_source_change).pack(side="left")
         self._folder_row(job, "Scanner saves to", "watch_dir", 2)
         self._folder_row(job, "Save PDFs to", "out_dir", 3)
         self._folder_row(job, "Error / partial to", "error_dir", 4)
 
-        # --- direct scanner (SANE)
-        sc = ttk.LabelFrame(left, text="Direct scanner (SANE / Ricoh fi-8170)", padding=8)
+        # --- direct scanner (TWAIN on Windows, SANE on macOS/Linux)
+        sc = ttk.LabelFrame(left, text="Direct scanner (TWAIN / SANE / Ricoh fi-8170)", padding=8)
         sc.pack(fill="x", pady=(8, 0))
         sc.columnconfigure(1, weight=1)
         ttk.Label(sc, text="Device").grid(row=0, column=0, sticky="w", pady=2)
         df = ttk.Frame(sc)
         df.grid(row=0, column=1, sticky="ew", pady=2, padx=(6, 0))
-        self.dev_combo = ttk.Combobox(df, textvariable=self._var("sane_device"), width=22)
+        self.dev_var = tk.StringVar(
+            value=self.s.twain_device if self.s.source == "twain" else self.s.sane_device
+        )
+        self.dev_combo = ttk.Combobox(df, textvariable=self.dev_var, width=22)
         self.dev_combo.pack(side="left", fill="x", expand=True)
         ttk.Button(df, text="Detect", width=6, command=self.detect_devices).pack(side="left", padx=(4, 0))
         opt_row = ttk.Frame(sc)
@@ -279,35 +286,85 @@ class App(tk.Tk):
     def set_status(self, text, bg, fg):
         self.status.config(text=text, bg=bg, fg=fg)
 
+    def _selected_device_id(self):
+        raw = self.dev_var.get().strip()
+        return self.device_map.get(raw, raw)
+
+    def _sync_device_to_settings(self):
+        dev_id = self._selected_device_id()
+        src = self.vars["source"].get()
+        if src == "twain":
+            self.s.twain_device = dev_id
+        elif src == "sane":
+            self.s.sane_device = dev_id
+
+    def on_source_change(self):
+        src = self.vars["source"].get()
+        self.device_map = {}
+        self.dev_combo["values"] = []
+        if src == "twain":
+            self.dev_var.set(self.s.twain_device)
+            self.detect_devices(quiet=True)
+        elif src == "sane":
+            self.dev_var.set(self.s.sane_device)
+            self.detect_devices(quiet=True)
+        else:
+            self.dev_var.set("")
+
     def collect(self):
         for name, var in self.vars.items():
             try:
                 setattr(self.s, name, var.get())
             except tk.TclError:
                 pass
+        self._sync_device_to_settings()
         self.s.save(CONFIG_PATH)
 
     def detect_devices(self, quiet=False):
+        src = self.vars["source"].get()
+        if src == "folder":
+            if not quiet:
+                messagebox.showinfo(
+                    "Watch folder mode",
+                    "Switch Scanner mode to TWAIN (Windows) or SANE (macOS/Linux) to detect scanners.",
+                )
+            return
+        if src == "twain":
+            self.say("Detecting TWAIN scanners (64-bit & 32-bit)...")
+
+            def _work_twain():
+                self.q.put(("devices", "twain", list_twain_devices(), quiet))
+
+            threading.Thread(target=_work_twain, daemon=True).start()
+            return
+
         if not find_scanimage():
             if not quiet:
                 messagebox.showwarning(
                     "SANE missing",
-                    "scanimage not found. Install sane-backends via `brew install sane-backends`.",
+                    "scanimage not found. On macOS, install sane-backends via `brew install sane-backends`.",
                 )
             return
-        self.say("Detecting USB scanners...")
+        self.say("Detecting USB scanners (SANE)...")
 
         def _work():
-            self.q.put(("devices", list_sane_devices(), quiet))
+            self.q.put(("devices", "sane", list_sane_devices(), quiet))
 
         threading.Thread(target=_work, daemon=True).start()
 
     def scan_sample(self):
         self.collect()
-        if not find_scanimage():
+        if self.s.source == "sane" and not find_scanimage():
             messagebox.showwarning(
                 "SANE missing",
                 "scanimage not found. Install sane-backends via `brew install sane-backends`.",
+            )
+            return
+        if self.s.source == "folder":
+            messagebox.showinfo(
+                "Sample scan",
+                "Switch Scanner mode to TWAIN or SANE to scan a sample page directly, "
+                "or click 'Set barcode areas...' to pick an existing image.",
             )
             return
         self.btn_sample.config(state="disabled")
@@ -431,7 +488,7 @@ class App(tk.Tk):
             elif s.source == "sane":
                 gen = sane_pages(self.stop_event, s)
             else:
-                gen = twain_pages(self.stop_event, s.dpi, duplex=s.sane_duplex)
+                gen = twain_pages(self.stop_event, s.dpi, duplex=s.sane_duplex, device=s.twain_device)
             for path, img in gen:
                 try:
                     ev = batcher.feed(img)
@@ -497,19 +554,40 @@ class App(tk.Tk):
                      f"Stopped. {item[1]} pages of an unfinished booklet were put in the error folder - rescan it.",
                      "warn")
         elif kind == "devices":
-            _, devices, quiet = item
-            ids = [d[0] for d in devices]
-            self.dev_combo["values"] = ids
-            if ids:
-                cur = self.vars["sane_device"].get().strip()
-                if not cur or cur not in ids:
-                    self.vars["sane_device"].set(ids[0])
-                summary = ", ".join(f"{desc} ({dev_id})" for dev_id, desc in devices)
-                self.say(f"Detected scanner: {summary}", "ok")
+            _, mode, devices, quiet = item
+            if mode != self.vars["source"].get():
+                return
+            self.device_map = {}
+            labels = []
+            for dev_id, desc in devices:
+                label = desc if mode == "twain" else dev_id
+                self.device_map[label] = dev_id
+                labels.append(label)
+            self.dev_combo["values"] = labels
+            if devices:
+                saved_id = self.s.twain_device if mode == "twain" else self.s.sane_device
+                cur_id = self._selected_device_id() or saved_id
+                chosen_label = next(
+                    (lbl for lbl, did in self.device_map.items() if did == cur_id),
+                    labels[0],
+                )
+                self.dev_var.set(chosen_label)
+                if mode == "twain":
+                    self.s.twain_device = self.device_map[chosen_label]
+                    summary = ", ".join(desc for _, desc in devices)
+                else:
+                    self.s.sane_device = self.device_map[chosen_label]
+                    summary = ", ".join(f"{desc} ({dev_id})" for dev_id, desc in devices)
+                self.say(f"Detected scanner ({mode.upper()}): {summary}", "ok")
             else:
-                self.say("No USB scanner detected. Check cable and power.", "warn")
+                msg = (
+                    "No 64-bit or 32-bit TWAIN scanner detected. Check USB/power and driver installation."
+                    if mode == "twain"
+                    else "No USB scanner detected (SANE). Check cable and power."
+                )
+                self.say(msg, "warn")
                 if not quiet:
-                    messagebox.showwarning("Detect scanners", "No SANE scanner was detected.")
+                    messagebox.showwarning("Detect scanners", msg)
         elif kind == "sample_ok":
             p = item[1]
             self.sample_path = p

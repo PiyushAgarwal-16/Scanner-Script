@@ -93,14 +93,15 @@ Because proprietary scanner drivers (like Ricoh PaperStream IP) are vendor-licen
 - Lists / opens official vendor download pages when a driver is missing.
 - Optionally runs `pnputil /scan-devices` for Windows PnP/WIA drivers and offers to install **NAPS2** (`winget install --id Cyanfish.NAPS2 -e`) as a universal WIA / eSCL / 32-bit+64-bit TWAIN companion.
 
-### Ricoh / Fujitsu fi-8170 (Critical 64-bit vs 32-bit rule!)
-- **Direct TWAIN mode (`TWAIN`) requires matching bitness:**
-  - The 64-bit `AnswerBookletScanner.exe` requires **64-bit** `twaindsm.dll` in `C:\Windows\System32\` **and** **PaperStream IP (TWAIN x64)**.
-  - Standard *PaperStream IP (TWAIN)* is **32-bit** and will **not** appear in a 64-bit app.
-- Download from PFU/Ricoh: https://www.pfu.ricoh.com/global/scanners/fisp/dl/  
-  *(Select **fi-8000 Series → fi-8170 → Windows → PaperStream IP (TWAIN x64)**.)*
-- If `twaindsm.dll` is missing in `C:\Windows\System32\`, download the 64-bit binary from https://github.com/twain/twain-dsm/releases.
-- **Alternative (zero bitness issues):** Install standard **PaperStream IP (TWAIN)** + **PaperStream Capture** (or **NAPS2**), set it to save scanned images into a folder, and choose **Watch folder** mode in this app.
+### Ricoh / Fujitsu fi-8170 (32-bit & 64-bit TWAIN)
+- The Windows build now includes a bundled **32-bit TWAIN bridge** (`windows\twain_bridge_x86.exe`), so **both** driver types work directly in **TWAIN** mode:
+  - **PaperStream IP (TWAIN)** (32-bit, installs into `C:\Windows\twain_32\Fjicube\`) — works automatically via the bundled 32-bit bridge.
+  - **PaperStream IP (TWAIN x64)** (64-bit, installs into `C:\Windows\twain_64\`) — works natively.
+- Open the app, choose **TWAIN** mode, and click **Detect** to pick your scanner (e.g. `PaperStream IP fi-8170 [32-bit]`).
+- If no driver is installed yet, download from PFU/Ricoh: https://www.pfu.ricoh.com/global/scanners/fisp/dl/  
+  *(Select **fi-8000 Series → fi-8170 → Windows → PaperStream IP (TWAIN x64)** or standard **PaperStream IP (TWAIN)**.)*
+- If 64-bit `twaindsm.dll` is missing in `C:\Windows\System32\`, download from https://github.com/twain/twain-dsm/releases.
+- **Watch folder alternative:** Use **PaperStream Capture** or **NAPS2** to save scanned images into a folder, and choose **Watch folder** mode in this app.
 
 ### Official drivers for other common scanner brands
 | Brand | USB VID | Official Download Portal | Notes |

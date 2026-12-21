@@ -105,13 +105,29 @@ Write-Host "[1/4] Checking TWAIN Data Source Manager & installed drivers..." -Fo
 $WinDir = $env:WINDIR
 if ([string]::IsNullOrWhiteSpace($WinDir)) { $WinDir = "C:\Windows" }
 
-$Dsm64 = Join-Path $WinDir "System32\twaindsm.dll"
+# Handle 32-bit PowerShell running on 64-bit Windows (WoW64 redirects System32 -> SysWOW64)
+$IsWow64 = [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess
+$Sys64Dir = if ($IsWow64) { Join-Path $WinDir "Sysnative" } else { Join-Path $WinDir "System32" }
+$PnpUtil = Join-Path $Sys64Dir "pnputil.exe"
+if (-not (Test-Path $PnpUtil)) {
+    $cmdPnp = Get-Command pnputil.exe -ErrorAction SilentlyContinue
+    if ($cmdPnp) { $PnpUtil = $cmdPnp.Source }
+}
+
+$Dsm64 = Join-Path $Sys64Dir "twaindsm.dll"
 $Dsm32 = Join-Path $WinDir "SysWOW64\twaindsm.dll"
 $HasDsm64 = Test-Path $Dsm64
 $HasDsm32 = Test-Path $Dsm32
 
+$BridgeExe = Join-Path $ScriptDir "twain_bridge_x86.exe"
+if (-not (Test-Path $BridgeExe)) {
+    $BridgeExe = Join-Path (Split-Path -Parent $ScriptDir) "_internal\windows\twain_bridge_x86.exe"
+}
+$HasBridge = Test-Path $BridgeExe
+
 Write-Host ("  64-bit twaindsm.dll (System32) : {0}" -f ($(if ($HasDsm64) { "FOUND" } else { "MISSING" })))
 Write-Host ("  32-bit twaindsm.dll (SysWOW64) : {0}" -f ($(if ($HasDsm32) { "FOUND" } else { "missing (only needed for 32-bit apps)" })))
+Write-Host ("  Bundled 32-bit TWAIN bridge    : {0}" -f ($(if ($HasBridge) { "FOUND" } else { "not bundled" })))
 
 $Twain64Dir = Join-Path $WinDir "twain_64"
 $Twain32Dir = Join-Path $WinDir "twain_32"
@@ -131,10 +147,15 @@ foreach ($d in $Ds32) { Write-Host ("    - " + $d.FullName) }
 
 if ($Ds64.Count -eq 0 -and $Ds32.Count -gt 0) {
     Write-Host ""
-    Write-Host "  NOTE: Only 32-bit TWAIN drivers were found." -ForegroundColor Magenta
-    Write-Host "  The 64-bit AnswerBookletScanner.exe requires 64-bit TWAIN drivers" -ForegroundColor Magenta
-    Write-Host "  (e.g. PaperStream IP (TWAIN x64)), OR use Watch Folder mode with" -ForegroundColor Magenta
-    Write-Host "  PaperStream Capture / NAPS2." -ForegroundColor Magenta
+    if ($HasBridge) {
+        Write-Host "  INFO: 32-bit TWAIN drivers were found (e.g. PaperStream IP)." -ForegroundColor Green
+        Write-Host "  Answer Booklet Scanner can use them directly via the bundled 32-bit bridge!" -ForegroundColor Green
+        Write-Host "  Choose 'TWAIN' mode inside the app and click 'Detect'." -ForegroundColor Green
+    } else {
+        Write-Host "  NOTE: Only 32-bit TWAIN drivers were found." -ForegroundColor Magenta
+        Write-Host "  Install 64-bit TWAIN drivers (e.g. PaperStream IP (TWAIN x64))," -ForegroundColor Magenta
+        Write-Host "  or use Watch Folder mode with PaperStream Capture / NAPS2." -ForegroundColor Magenta
+    }
 }
 Write-Host ""
 
@@ -188,7 +209,11 @@ if (-not $CheckOnly -and ($InfFiles.Count + $MsiFiles.Count + $ExeFiles.Count) -
     }
     foreach ($inf in $InfFiles) {
         Write-Host ("  Installing INF via pnputil: " + $inf.Name) -ForegroundColor Cyan
-        & pnputil.exe /add-driver "$($inf.FullName)" /install
+        if (Test-Path $PnpUtil) {
+            & $PnpUtil /add-driver "$($inf.FullName)" /install
+        } else {
+            Write-Host "    WARNING: pnputil.exe not found on this system." -ForegroundColor DarkYellow
+        }
     }
     foreach ($msi in $MsiFiles) {
         Write-Host ("  Installing MSI silently: " + $msi.Name) -ForegroundColor Cyan
@@ -236,10 +261,14 @@ if (-not $CheckOnly -and -not $NonInteractive) {
     Write-Host ""
     $ansScan = Read-Host "Run Windows hardware rescan (pnputil /scan-devices) for PnP/WIA drivers? [y/N]"
     if ($ansScan -match "^[Yy]") {
-        & pnputil.exe /scan-devices
+        if (Test-Path $PnpUtil) {
+            & $PnpUtil /scan-devices
+        } else {
+            Write-Host "  WARNING: pnputil.exe not found. Open Device Manager -> Action -> Scan for hardware changes." -ForegroundColor DarkYellow
+        }
     }
 
-    if ($DetectedVendors -contains "04C5" -and $Ds64.Count -eq 0) {
+    if ($DetectedVendors -contains "04C5" -and $Ds64.Count -eq 0 -and -not ($HasBridge -and $Ds32.Count -gt 0)) {
         $ansRicoh = Read-Host "Open Ricoh fi-8170 PaperStream IP (TWAIN x64) download page? [Y/n]"
         if ($ansRicoh -notmatch "^[Nn]") {
             Start-Process $VendorCatalog["04C5"].Url
