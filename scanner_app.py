@@ -4,7 +4,6 @@ Run:  python scanner_app.py
 """
 import queue
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -18,9 +17,10 @@ from PIL import Image, ImageTk
 
 from scanner_core import (DPI_OPTIONS, FORMATS, PAGE_SIZES, SANE_MODES,
                           BookletBatcher, ScanError, Settings, barcode_rotation,
-                          clean_student, find_scanimage, folder_pages, imread_any,
-                          list_sane_devices, list_twain_devices, parse_pageno, read_all,
-                          read_roi, sane_pages, scan_one_sample, twain_pages)
+                          clean_student, default_documents_dir, ensure_default_dirs,
+                          find_scanimage, folder_pages, imread_any, list_sane_devices,
+                          list_twain_devices, parse_pageno, read_all, read_roi, sane_pages,
+                          scan_one_sample, twain_pages)
 
 try:
     import winsound
@@ -119,7 +119,7 @@ class App(tk.Tk):
         super().__init__()
         self.title("Answer Booklet Scanner")
         self.geometry("1180x760")
-        self.s = Settings.load(CONFIG_PATH)
+        self.s = ensure_default_dirs(Settings.load(CONFIG_PATH))
         self.q = queue.Queue()
         self.stop_event = threading.Event()
         self.worker = None
@@ -251,9 +251,6 @@ class App(tk.Tk):
         self.btn_sample.pack(fill="x", pady=2)
         ttk.Button(tools, text="Set barcode areas...", command=self.open_picker).pack(fill="x", pady=2)
         ttk.Button(tools, text="Test decode on an image...", command=self.test_decode).pack(fill="x", pady=2)
-        if sys.platform == "win32":
-            ttk.Button(tools, text="Check / Install Scanner Drivers...",
-                       command=self.open_driver_helper).pack(fill="x", pady=2)
 
         self.btn_start = ttk.Button(left, text="START SCAN", command=self.start)
         self.btn_start.pack(fill="x", pady=(10, 2), ipady=8)
@@ -368,12 +365,16 @@ class App(tk.Tk):
         threading.Thread(target=_work, daemon=True).start()
 
     def _sample_dest_path(self):
-        if self.s.out_dir and Path(self.s.out_dir).is_dir():
-            return Path(self.s.out_dir) / "sample_page.png"
-        docs = Path.home() / "Documents"
-        if docs.is_dir():
-            return docs / "AnswerBookletScanner_sample.png"
-        return Path(tempfile.gettempdir()) / "booklet_sample_page.png"
+        if self.s.out_dir:
+            base = Path(self.s.out_dir).parent
+            if base.is_dir():
+                return base / "sample_page.png"
+        app_dir = default_documents_dir() / "AnswerBookletScanner"
+        try:
+            app_dir.mkdir(parents=True, exist_ok=True)
+            return app_dir / "sample_page.png"
+        except OSError:
+            return Path(tempfile.gettempdir()) / "booklet_sample_page.png"
 
     def scan_sample(self):
         self.collect()
@@ -404,28 +405,6 @@ class App(tk.Tk):
                 self.q.put(("sample_err", f"{type(e).__name__}: {e}"))
 
         threading.Thread(target=_work, daemon=True).start()
-
-    def open_driver_helper(self):
-        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-        candidates = [
-            Path(sys.executable).resolve().parent / "windows" / "setup_drivers.ps1",
-            base / "windows" / "setup_drivers.ps1",
-            Path(__file__).resolve().parent / "windows" / "setup_drivers.ps1",
-        ]
-        script = next((p for p in candidates if p.is_file()), None)
-        if script is None:
-            messagebox.showerror(
-                "Driver helper missing",
-                "Could not find windows\\setup_drivers.ps1. See INSTRUCTIONS.md for driver download links.",
-            )
-            return
-        try:
-            subprocess.Popen(
-                ["powershell.exe", "-ExecutionPolicy", "Bypass", "-NoExit", "-File", str(script)],
-                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
-            )
-        except OSError as e:
-            messagebox.showerror("Error", f"Could not launch driver setup helper: {e}")
 
     def open_picker(self):
         self.collect()

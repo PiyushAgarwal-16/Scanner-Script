@@ -49,6 +49,62 @@ def find_scanimage():
     return None
 
 
+def default_documents_dir():
+    """Return the user's Documents folder (handles Windows OneDrive redirection)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes as ct
+
+            class GUID(ct.Structure):
+                _fields_ = [
+                    ("Data1", ct.c_uint32),
+                    ("Data2", ct.c_uint16),
+                    ("Data3", ct.c_uint16),
+                    ("Data4", ct.c_ubyte * 8),
+                ]
+
+            folder_id = GUID(
+                0xFDD39AD0, 0x238F, 0x46AF,
+                (ct.c_ubyte * 8)(0xAD, 0x4F, 0x6C, 0x99, 0x00, 0xF5, 0x65, 0x54),
+            )
+            path_ptr = ct.c_wchar_p()
+            hr = ct.windll.shell32.SHGetKnownFolderPath(
+                ct.byref(folder_id), 0, None, ct.byref(path_ptr)
+            )
+            if hr == 0 and path_ptr.value:
+                try:
+                    return Path(path_ptr.value)
+                finally:
+                    ct.windll.ole32.CoTaskMemFree(path_ptr)
+        except Exception:
+            pass
+    return Path.home() / "Documents"
+
+
+def default_app_dirs():
+    """Default working folders under <Documents>/AnswerBookletScanner."""
+    base = default_documents_dir() / "AnswerBookletScanner"
+    return {
+        "watch_dir": str(base / "ScanInput"),
+        "out_dir": str(base / "ScannedPDFs"),
+        "error_dir": str(base / "Errors"),
+    }
+
+
+def ensure_default_dirs(s):
+    """Fill blank folder settings with Documents defaults and create them."""
+    defaults = default_app_dirs()
+    for key, val in defaults.items():
+        if not (getattr(s, key, "") or "").strip():
+            setattr(s, key, val)
+        p = Path(getattr(s, key))
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    return s
+
+
 def default_source():
     if sys.platform == "win32":
         return "twain"
@@ -778,9 +834,8 @@ def _open_source_manager(twain):
     raise RuntimeError(
         f"Could not load twaindsm.dll for {bits}-bit Python. Tried: "
         + " | ".join(errors)
-        + ". On 64-bit Windows, install the 64-bit TWAIN DSM (https://github.com/twain/twain-dsm/releases) "
-        + "and your scanner's 64-bit TWAIN driver (for Ricoh fi-8170: PaperStream IP (TWAIN x64)). "
-        + "Or run windows\\setup_drivers.ps1 / use Watch folder mode (e.g., with PaperStream Capture or NAPS2)."
+        + ". Install the matching TWAIN driver and DSM for your scanner, "
+        + "or use Watch folder mode."
     )
 
 

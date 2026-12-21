@@ -15,7 +15,3 @@ windows/twain_bridge_x86.exe
 # Local test scans & macOS files
 sample_page.png
 .DS_Store
-
-# Optional locally dropped proprietary vendor drivers (do not commit)
-windows/drivers/*
-!windows/drivers/README.txt

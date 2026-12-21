@@ -10,7 +10,6 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 datas = [
     ("INSTRUCTIONS.md", "."),
-    (os.path.join("windows", "setup_drivers.ps1"), "windows"),
 ]
 bridge_exe = os.path.join("windows", "twain_bridge_x86.exe")
 if os.path.isfile(bridge_exe):
