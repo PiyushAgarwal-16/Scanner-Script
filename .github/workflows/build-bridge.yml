@@ -1,0 +1,37 @@
+name: Build 32-bit TWAIN Bridge
+
+on:
+  push:
+    branches:
+      - fix/windows-twain-audit
+    paths:
+      - windows/twain_bridge_x86.py
+      - .github/workflows/build-bridge.yml
+  workflow_dispatch:
+
+jobs:
+  build-bridge:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (x86)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x86"
+
+      - name: Build twain_bridge_x86.exe
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytwain pyinstaller
+          pyinstaller --onefile --console --hidden-import twain --name twain_bridge_x86 --specpath build_x86 --workpath build_x86 --distpath windows windows/twain_bridge_x86.py
+          python -c "import subprocess, json; out = subprocess.check_output(['windows/twain_bridge_x86.exe', '--list'], text=True); print('Bridge --list output:', out); assert isinstance(json.loads(out), list)"
+
+      - name: Upload twain_bridge_x86.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: twain-bridge-x86
+          path: windows/twain_bridge_x86.exe
+          if-no-files-found: error
